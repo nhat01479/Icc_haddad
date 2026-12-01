@@ -1,0 +1,487 @@
+// ==UserScript==
+// @name         Fill Info (Update Year)
+// @namespace    http://tampermonkey.net/
+// @version      2.0
+// @match        *://icc.haddad.com/*
+// @grant        none
+// @require      https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js
+// ==/UserScript==
+
+//========================================
+// UPDATE DATA TOOL
+//========================================
+
+(function () {
+    'use strict';
+
+    const PO_COLUMN = 5; // cột chứa mã PO (children[5])
+    let stopRequested2 = false;
+
+    //========================
+    // Worker delay (không bị throttle khi tab ẩn/mất focus)
+    //========================
+    const workerCode2 = `
+        self.onmessage = function (e) {
+            const id = e.data.id;
+            setTimeout(() => self.postMessage(id), e.data.ms);
+        };
+    `;
+    const workerBlob2 = new Blob([workerCode2], { type: "application/javascript" });
+    const timerWorker2 = new Worker(URL.createObjectURL(workerBlob2));
+
+    let delayCounter2 = 0;
+    const pendingDelays2 = new Map();
+
+    timerWorker2.onmessage = (e) => {
+        const resolve = pendingDelays2.get(e.data);
+        if (resolve) {
+            pendingDelays2.delete(e.data);
+            resolve();
+        }
+    };
+
+    function delay(ms) {
+        return new Promise((resolve) => {
+            const id = ++delayCounter2;
+            pendingDelays2.set(id, resolve);
+            timerWorker2.postMessage({ id, ms });
+        });
+    }
+
+    const monthMap = {
+        "01": "January", "02": "February", "03": "March", "04": "April",
+        "05": "May", "06": "June", "07": "July", "08": "August",
+        "09": "September", "10": "October", "11": "November", "12": "December",
+    };
+
+    //========================
+    // Panel
+    //========================
+    const panel2 = document.createElement("div");
+
+    Object.assign(panel2.style, {
+        position: "fixed",
+        left: "20px",
+        bottom: "20px",
+        width: "230px",
+        background: "#fff",
+        border: "1px solid #e0e0e0",
+        borderRadius: "10px",
+        padding: "12px",
+        zIndex: 999999,
+        boxShadow: "0 4px 16px rgba(0,0,0,.15)",
+        fontFamily: "Arial, sans-serif",
+        fontSize: "13px",
+        boxSizing: "border-box"
+    });
+
+    const title2 = document.createElement("h3");
+    title2.innerText = "🛠️ Update Data";
+    Object.assign(title2.style, {
+        margin: "0 0 10px",
+        padding: "0 0 8px",
+        borderBottom: "1px solid #eee",
+        fontSize: "15px",
+        color: "#222",
+        cursor: "move",
+        userSelect: "none"
+    });
+
+    const count2 = document.createElement("div");
+    count2.innerText = "0 PO";
+    Object.assign(count2.style, {
+        marginBottom: "6px",
+        fontSize: "12px",
+        color: "#666"
+    });
+
+    const textarea2 = document.createElement("textarea");
+    textarea2.rows = 10;
+    textarea2.placeholder = 'Nhập JSON dạng:\n[{"po":"0744383","length":59,"width":39,"height":16,"totalQty":4,"weight":6.9,"lotCode":"0852","RFID":false}]';
+    Object.assign(textarea2.style, {
+        width: "100%",
+        boxSizing: "border-box",
+        border: "1px solid #ddd",
+        borderRadius: "6px",
+        padding: "6px",
+        resize: "vertical",
+        fontFamily: "monospace",
+        fontSize: "11px",
+        marginBottom: "8px"
+    });
+
+    textarea2.addEventListener("input", () => {
+        const list = getDataList(false);
+        count2.innerText = `${list ? list.length : 0} PO`;
+    });
+
+    //========================
+    // Buttons
+    //========================
+    function makeButton2(text, bg, color) {
+        const btn = document.createElement("button");
+        btn.innerText = text;
+        Object.assign(btn.style, {
+            display: "block",
+            width: "100%",
+            boxSizing: "border-box",
+            margin: "0 0 8px",
+            padding: "8px 10px",
+            border: "none",
+            borderRadius: "6px",
+            background: bg,
+            color: color || "#fff",
+            fontSize: "13px",
+            fontWeight: "600",
+            cursor: "pointer",
+            transition: "opacity .15s, transform .05s"
+        });
+        btn.addEventListener("mouseenter", () => btn.style.opacity = "0.85");
+        btn.addEventListener("mouseleave", () => btn.style.opacity = "1");
+        btn.addEventListener("mousedown", () => btn.style.transform = "scale(0.98)");
+        btn.addEventListener("mouseup", () => btn.style.transform = "scale(1)");
+        return btn;
+    }
+
+    const btnUpdateFields = makeButton2("✏️ Cập nhật thông tin", "#f08c00");
+    const btnUpdateLotCode = makeButton2("📅 Cập nhật Lot Code", "#0c8599");
+    const btnStop2 = makeButton2("⛔ Stop", "#e03131");
+    btnStop2.style.marginBottom = "0";
+
+    const logBox2 = document.createElement("div");
+
+    Object.assign(logBox2.style, {
+        marginTop: "10px",
+        border: "1px solid #eee",
+        borderRadius: "6px",
+        height: "100px",
+        overflowY: "auto",
+        padding: "6px",
+        background: "#fafafa",
+        fontSize: "8px",
+        lineHeight: "1.4"
+    });
+
+    panel2.append(
+        title2,
+        count2,
+        textarea2,
+        btnUpdateFields,
+        btnUpdateLotCode,
+        btnStop2,
+        logBox2
+    );
+
+    document.body.appendChild(panel2);
+
+    //========================
+    // Kéo thả panel (có lưu vị trí)
+    //========================
+    const POSITION_KEY = "updateDataTool_panelPosition";
+
+    function savePosition(left, top) {
+        try {
+            localStorage.setItem(POSITION_KEY, JSON.stringify({ left, top }));
+        } catch (err) {
+            console.warn("Không lưu được vị trí panel:", err);
+        }
+    }
+
+    function restorePosition() {
+        try {
+            const raw = localStorage.getItem(POSITION_KEY);
+            if (!raw) return;
+
+            const { left, top } = JSON.parse(raw);
+
+            if (typeof left !== "number" || typeof top !== "number") return;
+
+            // Đảm bảo vị trí đã lưu vẫn nằm trong màn hình hiện tại
+            const maxLeft = window.innerWidth - panel2.offsetWidth;
+            const maxTop = window.innerHeight - panel2.offsetHeight;
+
+            const safeLeft = Math.max(0, Math.min(left, maxLeft));
+            const safeTop = Math.max(0, Math.min(top, maxTop));
+
+            panel2.style.left = safeLeft + "px";
+            panel2.style.top = safeTop + "px";
+            panel2.style.right = "auto";
+            panel2.style.bottom = "auto";
+
+        } catch (err) {
+            console.warn("Không khôi phục được vị trí panel:", err);
+        }
+    }
+
+    restorePosition();
+
+    let isDragging2 = false;
+    let dragOffsetX2 = 0;
+    let dragOffsetY2 = 0;
+
+    title2.addEventListener("mousedown", (e) => {
+        isDragging2 = true;
+
+        const rect = panel2.getBoundingClientRect();
+
+        panel2.style.left = rect.left + "px";
+        panel2.style.top = rect.top + "px";
+        panel2.style.right = "auto";
+        panel2.style.bottom = "auto";
+
+        dragOffsetX2 = e.clientX - rect.left;
+        dragOffsetY2 = e.clientY - rect.top;
+
+        e.preventDefault();
+    });
+
+    document.addEventListener("mousemove", (e) => {
+        if (!isDragging2) return;
+
+        let newLeft = e.clientX - dragOffsetX2;
+        let newTop = e.clientY - dragOffsetY2;
+
+        const maxLeft = window.innerWidth - panel2.offsetWidth;
+        const maxTop = window.innerHeight - panel2.offsetHeight;
+
+        newLeft = Math.max(0, Math.min(newLeft, maxLeft));
+        newTop = Math.max(0, Math.min(newTop, maxTop));
+
+        panel2.style.left = newLeft + "px";
+        panel2.style.top = newTop + "px";
+    });
+
+    document.addEventListener("mouseup", () => {
+        if (isDragging2) {
+            const left = parseInt(panel2.style.left, 10);
+            const top = parseInt(panel2.style.top, 10);
+            savePosition(left, top);
+        }
+        isDragging2 = false;
+    });
+
+    //========================
+    // Utils
+    //========================
+
+    function log2(text, color = "black") {
+        const div = document.createElement("div");
+        div.textContent = text;
+        div.style.color = color;
+        logBox2.appendChild(div);
+        logBox2.scrollTop = logBox2.scrollHeight;
+    }
+
+    function getDataList(showAlert = true) {
+        const raw = textarea2.value.trim();
+
+        if (!raw) {
+            if (showAlert) alert("Chưa nhập dữ liệu JSON.");
+            return null;
+        }
+
+        try {
+            const parsed = JSON.parse(raw);
+
+            if (!Array.isArray(parsed)) {
+                if (showAlert) alert("Dữ liệu JSON phải là một mảng (array).");
+                return null;
+            }
+
+            return parsed;
+
+        } catch (err) {
+            if (showAlert) alert("JSON không hợp lệ: " + err.message);
+            return null;
+        }
+    }
+
+    function findRow(po) {
+        return [...document.querySelectorAll("tbody tr")]
+            .find(tr => tr.children[PO_COLUMN]?.textContent.trim() === po);
+    }
+
+    function setInputValue(row, selector, value) {
+        const input = row.querySelector(selector);
+
+        if (!input) {
+            log2(`   ❌ Không tìm thấy input: ${selector}`, "red");
+            return;
+        }
+
+        const setter = Object.getOwnPropertyDescriptor(
+            HTMLInputElement.prototype,
+            "value",
+        ).set;
+
+        setter.call(input, value);
+
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    async function updateLotCode(row, lotCode) {
+        if (!lotCode) return;
+
+        const calendarContainer = row.querySelector(".ui.icon.input input");
+
+        if (!calendarContainer) {
+            log2("   ❌ Không tìm thấy thẻ chứa calendar", "red");
+            return;
+        }
+
+        const monthCode = lotCode.substring(0, 2);
+        const monthName = monthMap[monthCode];
+
+        if (!monthName) {
+            log2(`   ❌ Lot code "${lotCode}" không hợp lệ`, "red");
+            return;
+        }
+
+        log2(`   📅 Mở lịch cho tháng: ${monthName}...`);
+
+        ["mousedown", "mouseup", "click"].forEach((eventType) => {
+            calendarContainer.dispatchEvent(new MouseEvent(eventType, { bubbles: true, cancelable: true, view: window }));
+        });
+
+        await delay(1000);
+
+        //=================================================================================================================================
+
+        // Kiểm tra năm trên lịch trước khi chọn tháng
+        const yearLabel = document.querySelector(".react-calendar__navigation__label__labelText--from");
+
+        if (yearLabel) {
+            const yearSuffix = Number(yearLabel.innerText.trim().slice(-2)) * 2; // 2027 -> 27 * 2 = 54
+            const lotSuffix = Number(String(lotCode).slice(-2));                 // "0854" -> 54
+
+            if (lotSuffix !== yearSuffix) {
+                const nextBtn = document.querySelector(".react-calendar__navigation__next-button");
+
+                if (nextBtn) {
+                    log2(`   ➡️ Năm trên lịch (${yearLabel.innerText.trim()}) chưa khớp, bấm sang năm kế`);
+                    nextBtn.click();
+                    await delay(800);
+                } else {
+                    log2("   ❌ Không tìm thấy nút next", "red");
+                }
+            }
+        }
+        //=================================================================================================================================
+
+        const monthBtn = [...document.querySelectorAll(".react-calendar__year-view__months__month")]
+            .find((btn) => btn.textContent.trim() === monthName);
+
+        if (!monthBtn) {
+            log2(`   ❌ Không tìm thấy nút tháng "${monthName}" trên lịch`, "red");
+
+            const closer = document.querySelector(".multi-select-closer");
+            if (closer) {
+                closer.click();
+                await delay(800);
+            }
+            return;
+        }
+
+        ["mousedown", "mouseup", "click"].forEach((eventType) => {
+            monthBtn.dispatchEvent(new MouseEvent(eventType, { bubbles: true, cancelable: true, view: window }));
+        });
+
+        await delay(1000);
+
+        const closer = document.querySelector(".multi-select-closer");
+        if (closer) {
+            closer.click();
+            await delay(1000);
+        }
+
+        log2(`   ✅ Đã chọn Lot Code tháng ${monthName}`, "green");
+    }
+
+    btnStop2.onclick = () => {
+        stopRequested2 = true;
+        log2("⛔ Đã yêu cầu dừng...", "red");
+    };
+
+    //========================
+    // Xử lý chính
+    //========================
+
+    async function runUpdate(mode) {
+        stopRequested2 = false;
+        logBox2.innerHTML = "";
+
+        const dataList = getDataList(true);
+        if (!dataList || !dataList.length) return;
+
+        let success = 0;
+        let notFound = 0;
+
+        log2(`🚀 Bắt đầu cập nhật ${dataList.length} PO (${mode === "fields" ? "thông tin" : "lot code"})`, "blue");
+
+        for (const data of dataList) {
+
+            if (stopRequested2) {
+                log2("⛔ Đã dừng.", "red");
+                break;
+            }
+
+            log2(`🔍 Đang xử lý PO: ${data.po}`);
+
+            const row = findRow(data.po);
+
+            if (!row) {
+                log2(`   🟡 Không tìm thấy PO ${data.po}`, "orange");
+                notFound++;
+                continue;
+            }
+
+            if (mode === "fields") {
+
+                if (data.totalQty !== undefined) setInputValue(row, 'div[property="totalQty"] input', data.totalQty);
+                if (data.weight !== undefined) setInputValue(row, 'div[property="weight"] input', data.weight);
+                if (data.length !== undefined) setInputValue(row, 'div[property="length"] input', data.length);
+                if (data.width !== undefined) setInputValue(row, 'div[property="width"] input', data.width);
+                if (data.height !== undefined) setInputValue(row, 'div[property="height"] input', data.height);
+
+                const rfid = row.querySelector('div[property="rfid"] input[type="checkbox"]');
+
+                if (rfid && typeof data.RFID === "boolean") {
+                    if (rfid.checked !== data.RFID) {
+                        rfid.click();
+                    }
+                    rfid.dispatchEvent(new Event("change", { bubbles: true }));
+                }
+
+                log2(`   🟢 Cập nhật thông tin thành công`, "green");
+
+            } else {
+                await updateLotCode(row, data.lotCode);
+            }
+
+            success++;
+
+            await delay(300);
+        }
+
+        alert(
+`Hoàn thành!
+
+✔ Thành công: ${success}
+
+🟡 Không tìm thấy: ${notFound}`
+        );
+
+        log2("--------------------------------");
+        log2(`✔ Thành công: ${success}`, "green");
+        log2(`🟡 Không tìm thấy: ${notFound}`, "orange");
+    }
+
+    //========================
+    // Events
+    //========================
+
+    btnUpdateFields.onclick = () => runUpdate("fields");
+    btnUpdateLotCode.onclick = () => runUpdate("lotcode");
+
+})();
