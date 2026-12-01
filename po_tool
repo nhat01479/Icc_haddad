@@ -1,0 +1,414 @@
+// ==UserScript==
+// @name         PO Tool
+// @namespace    http://tampermonkey.net/
+// @version      1.0
+// @description  Add / Download PDF / Print theo danh sách PO
+// @match        *://icc.haddad.com/*
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const DELAY_MS = 1500;
+    const POSITION_KEY = "poTool_panelPosition";
+    let stopRequested = false;
+
+    //========================
+    // Worker delay (không bị throttle khi tab ẩn/mất focus)
+    //========================
+    const workerCode = `
+        self.onmessage = function (e) {
+            const id = e.data.id;
+            setTimeout(() => self.postMessage(id), e.data.ms);
+        };
+    `;
+    const workerBlob = new Blob([workerCode], { type: "application/javascript" });
+    const timerWorker = new Worker(URL.createObjectURL(workerBlob));
+
+    let delayCounter = 0;
+    const pendingDelays = new Map();
+
+    timerWorker.onmessage = (e) => {
+        const resolve = pendingDelays.get(e.data);
+        if (resolve) {
+            pendingDelays.delete(e.data);
+            resolve();
+        }
+    };
+
+    function delay(ms) {
+        return new Promise((resolve) => {
+            const id = ++delayCounter;
+            pendingDelays.set(id, resolve);
+            timerWorker.postMessage({ id, ms });
+        });
+    }
+
+    //========================
+    // Panel
+    //========================
+    const panel = document.createElement("div");
+
+    Object.assign(panel.style, {
+        position: "fixed",
+        right: "20px",
+        bottom: "20px",
+        width: "230px",
+        background: "#fff",
+        border: "1px solid #e0e0e0",
+        borderRadius: "10px",
+        padding: "8px 10px 8px 16px",
+        zIndex: 999999,
+        boxShadow: "0 4px 16px rgba(0,0,0,.15)",
+        fontFamily: "Arial, sans-serif",
+        fontSize: "13px",
+        boxSizing: "border-box"
+    });
+
+    const title = document.createElement("h3");
+    title.innerText = "📋 PO Tool";
+    Object.assign(title.style, {
+        margin: "0 0 10px",
+        padding: "0 0 8px",
+        borderBottom: "1px solid #eee",
+        fontSize: "15px",
+        color: "#222"
+    });
+
+    const count = document.createElement("div");
+    count.innerText = "0 PO";
+    Object.assign(count.style, {
+        marginBottom: "6px",
+        fontSize: "12px",
+        color: "#666"
+    });
+
+    const textarea = document.createElement("textarea");
+    textarea.rows = 6;
+    textarea.placeholder = "Nhập danh sách PO...";
+    Object.assign(textarea.style, {
+        width: "100%",
+        boxSizing: "border-box",
+        border: "1px solid #ddd",
+        borderRadius: "6px",
+        padding: "6px",
+        resize: "vertical",
+        fontFamily: "inherit",
+        fontSize: "12px",
+        marginBottom: "8px"
+    });
+
+    textarea.addEventListener("input", () => {
+        count.innerText = `${getPOList().length} PO`;
+    });
+
+    //========================
+    // Buttons
+    //========================
+
+    function makeButton(text, bg, color) {
+        const btn = document.createElement("button");
+        btn.innerText = text;
+        Object.assign(btn.style, {
+            display: "block",
+            width: "100%",
+            boxSizing: "border-box",
+            margin: "0 0 8px",
+            padding: "8px 10px 8px 16px",
+            border: "none",
+            borderRadius: "6px",
+            background: bg,
+            color: color || "#fff",
+            fontSize: "13px",
+            fontWeight: "600",
+            textAlign: "left", // Canh trái nội dung
+            cursor: "pointer",
+            transition: "opacity .15s, transform .05s"
+        });
+        btn.addEventListener("mouseenter", () => btn.style.opacity = "0.85");
+        btn.addEventListener("mouseleave", () => btn.style.opacity = "1");
+        btn.addEventListener("mousedown", () => btn.style.transform = "scale(0.98)");
+        btn.addEventListener("mouseup", () => btn.style.transform = "scale(1)");
+        return btn;
+    }
+
+    const btnAdd = makeButton("➕ Add", "#2f9e44");
+    const btnPrint = makeButton("🖨️ Print", "#5f3dc4");
+    const btnDownload = makeButton("📥 Download PDF", "#1971c2");
+    const btnStop = makeButton("⛔ Stop", "#e03131");
+    btnStop.style.marginBottom = "0";
+
+    const logBox = document.createElement("div");
+
+    Object.assign(logBox.style, {
+        marginTop: "10px",
+        border: "1px solid #eee",
+        borderRadius: "6px",
+        height: "100px",
+        overflowY: "auto",
+        padding: "6px",
+        background: "#fafafa",
+        fontSize: "8px",
+        lineHeight: "1.4"
+    });
+
+    panel.append(
+        title,
+        count,
+        textarea,
+        btnAdd,
+        btnPrint,
+        btnDownload,
+        btnStop,
+        logBox
+    );
+
+    document.body.appendChild(panel);
+
+    //========================
+    // Kéo thả panel (có lưu vị trí)
+    //========================
+    title.style.cursor = "move";
+    title.style.userSelect = "none";
+
+    function savePosition(left, top) {
+        try {
+            localStorage.setItem(POSITION_KEY, JSON.stringify({ left, top }));
+        } catch (err) {
+            console.warn("Không lưu được vị trí panel:", err);
+        }
+    }
+
+    function restorePosition() {
+        try {
+            const raw = localStorage.getItem(POSITION_KEY);
+            if (!raw) return;
+
+            const { left, top } = JSON.parse(raw);
+
+            if (typeof left !== "number" || typeof top !== "number") return;
+
+            // Đảm bảo vị trí đã lưu vẫn nằm trong màn hình hiện tại
+            const maxLeft = window.innerWidth - panel.offsetWidth;
+            const maxTop = window.innerHeight - panel.offsetHeight;
+
+            const safeLeft = Math.max(0, Math.min(left, maxLeft));
+            const safeTop = Math.max(0, Math.min(top, maxTop));
+
+            panel.style.left = safeLeft + "px";
+            panel.style.top = safeTop + "px";
+            panel.style.right = "auto";
+            panel.style.bottom = "auto";
+
+        } catch (err) {
+            console.warn("Không khôi phục được vị trí panel:", err);
+        }
+    }
+
+    restorePosition();
+
+    let isDragging = false;
+    let dragOffsetX = 0;
+    let dragOffsetY = 0;
+
+    title.addEventListener("mousedown", (e) => {
+        isDragging = true;
+
+        const rect = panel.getBoundingClientRect();
+
+        // Chuyển từ right/bottom sang left/top để kéo được tự do
+        panel.style.left = rect.left + "px";
+        panel.style.top = rect.top + "px";
+        panel.style.right = "auto";
+        panel.style.bottom = "auto";
+
+        dragOffsetX = e.clientX - rect.left;
+        dragOffsetY = e.clientY - rect.top;
+
+        e.preventDefault();
+    });
+
+    document.addEventListener("mousemove", (e) => {
+        if (!isDragging) return;
+
+        let newLeft = e.clientX - dragOffsetX;
+        let newTop = e.clientY - dragOffsetY;
+
+        // Giới hạn không cho kéo ra ngoài màn hình
+        const maxLeft = window.innerWidth - panel.offsetWidth;
+        const maxTop = window.innerHeight - panel.offsetHeight;
+
+        newLeft = Math.max(0, Math.min(newLeft, maxLeft));
+        newTop = Math.max(0, Math.min(newTop, maxTop));
+
+        panel.style.left = newLeft + "px";
+        panel.style.top = newTop + "px";
+    });
+
+    document.addEventListener("mouseup", () => {
+        if (isDragging) {
+            const left = parseInt(panel.style.left, 10);
+            const top = parseInt(panel.style.top, 10);
+            savePosition(left, top);
+        }
+        isDragging = false;
+    });
+
+    //========================
+    // Utils
+    //========================
+
+    function getPOList() {
+        return textarea.value
+            .split(/[\n,;]/)
+            .map(x => x.trim())
+            .filter(Boolean);
+    }
+
+    function log(text, color = "black") {
+
+        const div = document.createElement("div");
+
+        div.textContent = text;
+        div.style.color = color;
+
+        logBox.appendChild(div);
+
+        logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    btnStop.onclick = () => {
+
+        stopRequested = true;
+
+        log("⛔ Đã yêu cầu dừng...", "red");
+    };
+
+    //========================
+    // Hàm dùng chung
+    //========================
+
+    async function processPO(action, poColumn) {
+
+        stopRequested = false;
+
+        logBox.innerHTML = "";
+
+        const poList = getPOList();
+
+        if (!poList.length) {
+
+            alert("Chưa nhập PO.");
+
+            return;
+        }
+
+        const rows = document.querySelectorAll("table.ui.table tbody tr");
+
+        const rowMap = new Map();
+
+        rows.forEach(row => {
+
+            const tds = row.querySelectorAll("td");
+
+            if (tds.length > poColumn) {
+
+                rowMap.set(
+                    tds[poColumn].innerText.trim(),
+                    row
+                );
+            }
+
+        });
+
+        let success = 0;
+        let notFound = 0;
+        let noButton = 0;
+
+        log(`🚀 Bắt đầu ${action} ${poList.length} PO`, "blue");
+
+        for (const po of poList) {
+
+            if (stopRequested) {
+
+                log("⛔ Đã dừng.", "red");
+
+                break;
+            }
+
+            const row = rowMap.get(po);
+
+            if (!row) {
+
+                log(`🟡 ${po} - Không tìm thấy`, "orange");
+
+                notFound++;
+
+                continue;
+            }
+
+            let btn;
+
+            if (action === "Add") {
+
+                btn = row.querySelector("td:first-child button");
+
+            } else {
+
+                btn = [...row.querySelectorAll("button")]
+                    .find(b => b.textContent.trim() === action);
+
+            }
+
+            if (!btn) {
+
+                log(`🔴 ${po} - Không có nút ${action}`, "red");
+
+                noButton++;
+
+                continue;
+            }
+
+            btn.click();
+
+            log(`🟢 ${po} - ${action} thành công`, "green");
+
+            success++;
+
+            await delay(DELAY_MS);
+
+        }
+
+        const totalError = notFound + noButton;
+
+        alert(
+`Hoàn thành!
+
+✔ Thành công: ${success}
+
+❌ Lỗi: ${totalError}
+
+🟡 Không tìm thấy: ${notFound}
+
+🔴 Không có nút ${action}: ${noButton}`
+        );
+
+        log("--------------------------------");
+
+        log(`✔ Thành công: ${success}`, "green");
+        log(`🟡 Không tìm thấy: ${notFound}`, "orange");
+        log(`🔴 Không có nút ${action}: ${noButton}`, "red");
+    }
+
+    //========================
+    // Events
+    //========================
+
+    btnAdd.onclick = () => processPO("Add", 2);
+
+    btnDownload.onclick = () => processPO("Download PDF", 4);
+
+    btnPrint.onclick = () => processPO("Print", 5);
+
+})();
